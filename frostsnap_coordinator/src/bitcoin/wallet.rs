@@ -277,6 +277,32 @@ impl CoordSuperWallet {
         }
     }
 
+    /// Look for a key's past transactions, for a wallet that may have been used before it was
+    /// added here. A wallet generated here has none, so it never needs this.
+    pub fn find_history(&mut self, master_appkey: MasterAppkey) {
+        self.initialize_key(master_appkey);
+        self.resync_monitoring(HashMap::new());
+        self.chain_client.find_history();
+    }
+
+    /// Forget the blocks above `height`, so a chain source that resumes from the tip checks them
+    /// again. Returns whether any were forgotten.
+    pub fn rewind_chain(&mut self, height: u32) -> Result<bool> {
+        let Some(lowest_above) = self
+            .chain
+            .tip()
+            .iter()
+            .take_while(|cp| cp.height() > height)
+            .last()
+        else {
+            return Ok(false);
+        };
+        let mut db = self.db.lock().unwrap();
+        self.chain.mutate(&mut db, |chain| {
+            Ok((true, chain.disconnect_from(lowest_above.block_id())?))
+        })
+    }
+
     pub fn list_addresses(&mut self, master_appkey: MasterAppkey) -> Vec<AddressInfo> {
         self.initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();

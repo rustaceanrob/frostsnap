@@ -135,6 +135,8 @@ enum Message {
     SetStatusSink(Box<dyn Sink<ChainStatus>>),
     /// Start a stopped node now instead of at its next retry.
     Reconnect,
+    /// Check past filters again for the watched scripts, for a wallet that may have history.
+    Rescan,
 }
 
 /// Cheap, cloneable handle the rest of the app holds.
@@ -210,6 +212,12 @@ impl FilterClient {
     pub fn reconnect(&self) {
         let _ = self.req_sender.unbounded_send(Message::Reconnect);
     }
+
+    /// Filters already checked were checked without the new scripts, so go over them again from
+    /// the birthday.
+    pub fn find_history(&self) {
+        let _ = self.req_sender.unbounded_send(Message::Rescan);
+    }
 }
 
 /// Owns the node and event loop; run on a dedicated thread.
@@ -273,6 +281,7 @@ impl FilterHandler {
         });
         let mut status = FilterStatusTracker::new(0);
         let mut restart_delay = MIN_RESTART_DELAY;
+        let mut rewind = false;
         rt.block_on(async move {
             loop {
                 // Only blocks whose filters have been checked go into `tip`, so the wallet never
@@ -283,6 +292,16 @@ impl FilterHandler {
                     track_wallet(&mut watch, &wallet.tx_graph.index);
                     (wallet.chain_tip(), watch)
                 };
+                // A rescan starts again from the birthday. The wallet forgets the blocks above it
+                // too, after any update still queued, so its tip carries the rescan's progress
+                // across a restart the way it does a sync's.
+                if std::mem::take(&mut rewind) {
+                    let height = birthday.start_height();
+                    tip = tip
+                        .floor_at(height)
+                        .expect("the genesis block is at or below the birthday");
+                    let _ = writer.unbounded_send(WriterMessage::Rewind(height));
+                }
                 let seed = seed_state(&tip, &birthday);
                 // A chain never synced before, with no wallet that could have been paid in it, has
                 // nothing in past blocks to find, so filters can start at the tip.
@@ -319,10 +338,10 @@ impl FilterHandler {
                 subscribe_watch_set_to_gossip(&requester, &watch, &mut gossip).await;
                 let stopped = loop {
                     tokio::select! {
-                        stopped = &mut node_handle => break stopped,
+                        stopped = &mut node_handle => break Some(stopped),
                         event = event_rx.recv() => {
                             let Some(event) = event else {
-                                break (&mut node_handle).await;
+                                break Some((&mut node_handle).await);
                             };
                             match event {
                                 Event::ChainUpdate(changes) => {
@@ -437,7 +456,7 @@ impl FilterHandler {
                                     status.peers = u32::from(REQUIRED_PEERS);
                                 }
                                 Some(_) => {}
-                                None => break (&mut node_handle).await,
+                                None => break Some((&mut node_handle).await),
                             }
                             status.emit();
                         }
@@ -452,7 +471,7 @@ impl FilterHandler {
                                 Some(warning) => {
                                     event!(Level::DEBUG, %warning, "compact filter node warning");
                                 }
-                                None => break (&mut node_handle).await,
+                                None => break Some((&mut node_handle).await),
                             }
                         }
                         tx = async {
@@ -500,6 +519,11 @@ impl FilterHandler {
                                 }
                                 Some(Message::SetStatusSink(sink)) => status.set_sink(sink),
                                 Some(Message::Reconnect) => {}
+                                Some(Message::Rescan) => {
+                                    node_handle.abort();
+                                    rewind = true;
+                                    break None;
+                                }
                                 None => {
                                     node_handle.abort();
                                     return;
@@ -508,6 +532,8 @@ impl FilterHandler {
                         }
                     }
                 };
+                // A rescan starts its node at once.
+                let Some(stopped) = stopped else { continue };
                 *self.requester.lock().unwrap() = None;
                 match stopped {
                     Ok(Ok(())) => event!(Level::WARN, "compact filter node exited"),
@@ -532,6 +558,10 @@ impl FilterHandler {
                             // The next node starts from a fresh snapshot of the wallet.
                             Some(Message::RefreshWatchSet) => {}
                             Some(Message::SetStatusSink(sink)) => status.set_sink(sink),
+                            Some(Message::Rescan) => {
+                                rewind = true;
+                                break;
+                            }
                             None => return,
                         },
                     }
@@ -576,6 +606,8 @@ async fn subscribe_watch_set_to_gossip(
 /// What the event loop hands the wallet writer, which saves each in the order it was sent.
 enum WriterMessage {
     Update(FullScanResponse<KeychainId, ConfirmationBlockTime>),
+    /// Forget the blocks above this height.
+    Rewind(u32),
 }
 
 fn write_wallet_updates<SW, F>(
@@ -590,9 +622,10 @@ fn write_wallet_updates<SW, F>(
         let mut wallet = super_wallet.lock().expect("must lock");
         let changed = match message {
             WriterMessage::Update(update) => wallet.apply_update(update),
+            WriterMessage::Rewind(height) => wallet.rewind_chain(height),
         };
         match changed {
-            // An update doesn't say whose transactions changed, so every wallet is told.
+            // Neither says whose transactions changed, so every wallet is told.
             Ok(true) => {
                 for master_appkey in wallet.master_appkeys() {
                     let txs = wallet.list_transactions(master_appkey);
@@ -681,5 +714,43 @@ mod test {
         // Skip the restart delay.
         client.reconnect();
         next_stop();
+    }
+    /// A rescan's rewind lands after any update still queued, so it undoes that update too, and
+    /// it is saved: a restarted node resumes from the birthday.
+    #[test]
+    fn rewind_is_saved_after_queued_updates() {
+        use crate::bitcoin::backend::ChainBackend;
+
+        let network = bitcoin::Network::Regtest;
+        let db = Arc::new(sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        let (client, _handler) = new(network).unwrap();
+        let load = || {
+            CoordSuperWallet::load_or_init(
+                db.clone(),
+                network,
+                ChainBackend::CompactFilters(client.clone()),
+            )
+            .unwrap()
+        };
+        let wallet = Arc::new(sync::Mutex::new(load()));
+        let high = wallet.lock().unwrap().chain_tip().insert(BlockId {
+            height: 5,
+            hash: hash(5),
+        });
+        let (messages, received) = mpsc::unbounded();
+        let update = FullScanResponse {
+            tx_update: Default::default(),
+            last_active_indices: Default::default(),
+            chain_update: Some(high),
+        };
+        messages
+            .unbounded_send(WriterMessage::Update(update))
+            .unwrap();
+        messages.unbounded_send(WriterMessage::Rewind(0)).unwrap();
+        drop(messages);
+        write_wallet_updates(wallet, received, |_, _| {});
+        assert_eq!(load().chain_tip().height(), 0);
     }
 }
