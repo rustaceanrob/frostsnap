@@ -1,6 +1,8 @@
 //! Compact block filter matching for the BIP157 backend. Filters are matched against an index of
 //! the wallet's scripts held apart from the wallet, so matching never waits on the wallet's lock.
 
+pub mod node;
+
 use super::wallet::{KeychainId, WalletIndexer};
 use bdk_chain::{
     bitcoin::{Block, Transaction},

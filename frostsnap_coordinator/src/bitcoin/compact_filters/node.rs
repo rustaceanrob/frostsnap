@@ -1,0 +1,527 @@
+//! BIP157 node driver: turns filter events into wallet updates.
+
+use super::{scan_block, scan_unconfirmed, track_wallet, MATCH_LOOKAHEAD};
+use crate::bitcoin::{
+    chain_sync::ChainStatus,
+    wallet::{CoordSuperWallet, KeychainId, WalletIndexer},
+};
+use crate::Sink;
+use anyhow::{anyhow, Context, Result};
+use bdk_chain::{
+    bitcoin::{self},
+    spk_client::FullScanResponse,
+    BlockId, CheckPoint, ConfirmationBlockTime,
+};
+use bip157::{
+    chain::BlockHeaderChanges, ChainState, Checkpoint, Event, GossipMonitorRequestBuilder,
+    Receiver, Requester, Snapshot,
+};
+use futures::{channel::mpsc, StreamExt};
+use std::{
+    collections::BTreeMap,
+    ops::Deref,
+    sync::{self, Arc},
+    time::Duration,
+};
+use tracing::{event, Level};
+
+/// Blocks below the wallet's tip to restart syncing from, so an offline reorg is still noticed. The
+/// node reports the ten headers ending at the tip once its filters are checked, so the block this
+/// far below is one the wallet holds.
+const RESEED_DEPTH: u32 = 9;
+
+/// Peers a filter node waits on before trusting a filter.
+const REQUIRED_PEERS: u8 = 2;
+
+/// Worker threads for the node's runtime. They only carry the node and its peer connections:
+/// the event loop runs on the handler's own thread and wallet writes on tokio's blocking pool.
+const NODE_WORKER_THREADS: usize = 2;
+
+/// Share of the tip block's average fee rate offered for a confirmation target of 1, 2 and 3 or
+/// more blocks. The average is what the next block paid; a quarter of it can wait.
+const FEE_SHARE_BY_TARGET: [f64; 3] = [1.0, 0.5, 0.25];
+
+/// Wait before starting a node again after one stops, doubling up to `MAX_RESTART_DELAY` while
+/// nodes keep stopping before they reach the tip.
+const MIN_RESTART_DELAY: Duration = Duration::from_secs(5);
+const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
+
+/// Pick the starting `ChainState` given the wallet's tip and birthday.
+fn seed_state(tip: &CheckPoint, birthday: &Snapshot) -> ChainState {
+    if tip.height() == 0 {
+        return ChainState::Snapshot(birthday.clone());
+    }
+    let resume = tip
+        .floor_below(RESEED_DEPTH)
+        .unwrap_or_else(|| tip.iter().last().expect("a checkpoint always has a base"));
+    ChainState::Checkpoint(Checkpoint::new(resume.height(), resume.hash()))
+}
+
+enum Message {
+    RefreshWatchSet,
+    SetStatusSink(Box<dyn Sink<ChainStatus>>),
+    /// Start a stopped node now instead of at its next retry.
+    Reconnect,
+}
+
+/// Cheap, cloneable handle the rest of the app holds.
+#[derive(Clone)]
+pub struct FilterClient {
+    req_sender: mpsc::UnboundedSender<Message>,
+    requester: Arc<sync::Mutex<Option<Requester>>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl FilterClient {
+    fn requester(&self) -> Result<Requester> {
+        self.requester
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| anyhow!("the compact filter node is not running"))
+    }
+
+    pub fn monitor_keychain(&self, _keychain: KeychainId, _next_index: u32) {
+        let _ = self.req_sender.unbounded_send(Message::RefreshWatchSet);
+    }
+
+    /// Returns once the transaction has been sent to a peer.
+    pub fn broadcast(&self, transaction: bitcoin::Transaction) -> Result<bitcoin::Txid> {
+        let txid = transaction.compute_txid();
+        let requester = self.requester()?;
+        self.runtime
+            .block_on(async move { requester.submit_package(transaction).await })
+            .map_err(|err| anyhow!("broadcasting {txid}: {err:?}"))?;
+        event!(Level::INFO, %txid, "broadcast sent");
+        Ok(txid)
+    }
+
+    /// The tip block's average fee rate, scaled down for less urgent targets.
+    pub fn estimate_fee(
+        &self,
+        target_blocks: &[usize],
+    ) -> Result<BTreeMap<usize, bitcoin::FeeRate>> {
+        if target_blocks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let requester = self.requester()?;
+        self.runtime.block_on(async move {
+            let floor = requester.broadcast_min_feerate().await.ok();
+            let tip = requester
+                .chain_tip()
+                .await
+                .map_err(|err| anyhow!("asking for the chain tip: {err:?}"))?;
+            let average = requester
+                .average_fee_rate(tip.block_hash())
+                .await
+                .map_err(|err| anyhow!("fetching the tip block's fee rate: {err:?}"))?;
+            Ok(target_blocks
+                .iter()
+                .map(|&target| {
+                    let share = FEE_SHARE_BY_TARGET[target.clamp(1, FEE_SHARE_BY_TARGET.len()) - 1];
+                    let rate = bitcoin::FeeRate::from_sat_per_kwu(
+                        (average.to_sat_per_kwu() as f64 * share) as u64,
+                    );
+                    // Never below the lowest fee rate peers relay.
+                    (target, floor.map_or(rate, |floor| rate.max(floor)))
+                })
+                .collect())
+        })
+    }
+
+    pub fn set_status_sink(&self, sink: Box<dyn Sink<ChainStatus>>) {
+        let _ = self.req_sender.unbounded_send(Message::SetStatusSink(sink));
+    }
+
+    /// A running node keeps a rotating set of peers, so this only starts a stopped one early.
+    pub fn reconnect(&self) {
+        let _ = self.req_sender.unbounded_send(Message::Reconnect);
+    }
+}
+
+/// Owns the node and event loop; run on a dedicated thread.
+pub struct FilterHandler {
+    network: bitcoin::Network,
+    req_recv: mpsc::UnboundedReceiver<Message>,
+    requester: Arc<sync::Mutex<Option<Requester>>>,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+/// Build a `FilterClient` and its `FilterHandler`.
+pub fn new(network: bitcoin::Network) -> Result<(FilterClient, FilterHandler)> {
+    let (req_sender, req_recv) = mpsc::unbounded();
+    let requester = Arc::new(sync::Mutex::new(None));
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(NODE_WORKER_THREADS)
+            .enable_all()
+            .build()
+            .context("building the tokio runtime for the filter node")?,
+    );
+    Ok((
+        FilterClient {
+            req_sender,
+            requester: requester.clone(),
+            runtime: runtime.handle().clone(),
+        },
+        FilterHandler {
+            network,
+            req_recv,
+            requester,
+            runtime,
+        },
+    ))
+}
+
+impl FilterHandler {
+    /// Run the event loop until the client is dropped, applying updates to `super_wallet`.
+    ///
+    /// A node stops when it runs out of peers to dial, such as when offline. Another is started from
+    /// the wallet's tip after a delay.
+    pub fn run<SW, F>(self, super_wallet: SW, update_action: F) -> Result<()>
+    where
+        SW: Deref<Target = sync::Mutex<CoordSuperWallet>> + Clone + Send + 'static,
+        F: FnMut(frostsnap_core::MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>)
+            + Send
+            + 'static,
+    {
+        let network = self.network;
+        // Where a wallet with no history starts; mainnet floors at taproot activation.
+        let birthday = match network {
+            bitcoin::Network::Bitcoin => Snapshot::taproot_activation(),
+            _ => Snapshot::genesis(network),
+        };
+        let rt = self.runtime.clone();
+        let mut req_recv = self.req_recv;
+        let (writer, writer_recv) = mpsc::unbounded::<WriterMessage>();
+        let _writer = rt.spawn_blocking({
+            let super_wallet = super_wallet.clone();
+            move || write_wallet_updates(super_wallet, writer_recv, update_action)
+        });
+        let mut restart_delay = MIN_RESTART_DELAY;
+        rt.block_on(async move {
+            loop {
+                // Only blocks whose filters have been checked go into `tip`, so the wallet never
+                // records a block it hasn't looked at, and a restart resumes below the last one.
+                let (mut tip, mut watch) = {
+                    let wallet = super_wallet.lock().expect("must lock");
+                    let mut watch = WalletIndexer::new(MATCH_LOOKAHEAD, false);
+                    track_wallet(&mut watch, &wallet.tx_graph.index);
+                    (wallet.chain_tip(), watch)
+                };
+                let seed = seed_state(&tip, &birthday);
+                // A chain never synced before, with no wallet that could have been paid in it, has
+                // nothing in past blocks to find, so filters can start at the tip.
+                let headers_only = tip.height() == 0 && watch.keychains().len() == 0;
+                event!(
+                    Level::INFO,
+                    network = network.to_string(),
+                    watched_scripts = watch.inner().all_spks().len(),
+                    headers_only,
+                    "starting compact filter node"
+                );
+                let mut builder = bip157::Builder::new(network)
+                    .required_peers(REQUIRED_PEERS)
+                    .chain_state(seed)
+                    .fetch_witness_data();
+                if headers_only {
+                    builder = builder.headers_only_sync();
+                }
+                let (node, client) = builder.build();
+                let bip157::Client {
+                    requester,
+                    mut event_rx,
+                    ..
+                } = client;
+                *self.requester.lock().unwrap() = Some(requester.clone());
+                let mut node_handle = tokio::spawn(node.run());
+                let mut gossip = None;
+                subscribe_watch_set_to_gossip(&requester, &watch, &mut gossip).await;
+                let stopped = loop {
+                    tokio::select! {
+                        stopped = &mut node_handle => break stopped,
+                        event = event_rx.recv() => {
+                            let Some(event) = event else {
+                                break (&mut node_handle).await;
+                            };
+                            match event {
+                                Event::ChainUpdate(changes) => {
+                                    match &changes {
+                                        BlockHeaderChanges::Reorganized { accepted, reorganized } => {
+                                            event!(
+                                                Level::INFO,
+                                                disconnected = reorganized.len(),
+                                                connected = accepted.len(),
+                                                "the chain reorganised"
+                                            );
+                                            // Only a reorg changes the checked blocks: a different
+                                            // block at a height we hold replaces ours, and bdk drops
+                                            // everything above it. New headers wait for their filters.
+                                            for header in accepted {
+                                                if tip.get(header.height).is_some() {
+                                                    tip = tip.insert(BlockId {
+                                                        height: header.height,
+                                                        hash: header.block_hash(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        BlockHeaderChanges::ForkAdded(header) => {
+                                            event!(
+                                                Level::DEBUG,
+                                                height = header.height,
+                                                "saw a competing fork"
+                                            );
+                                        }
+                                        BlockHeaderChanges::Connected(_) => {}
+                                    }
+                                }
+                                Event::IndexedFilter(filter) => {
+                                    if !filter.contains_any(watch.inner().all_spks().values()) {
+                                        continue;
+                                    }
+                                    let hash = filter.block_hash();
+                                    let height = filter.height();
+                                    event!(
+                                        Level::DEBUG,
+                                        height,
+                                        "a filter matched; fetching its block",
+                                    );
+                                    match requester.get_block(hash).await {
+                                        Ok(block) => {
+                                            let found =
+                                                scan_block(&mut watch, &block.block, block.height);
+                                            if found.is_none() {
+                                                event!(
+                                                    Level::DEBUG,
+                                                    height,
+                                                    "the block held nothing of ours"
+                                                );
+                                            }
+                                            if let Some(mut update) = found {
+                                                tip = tip.insert(BlockId { height, hash });
+                                                update.chain_update = Some(tip.clone());
+                                                event!(
+                                                    Level::INFO,
+                                                    height,
+                                                    transactions = update.tx_update.txs.len(),
+                                                    "found wallet transactions in a block"
+                                                );
+                                                let _ = writer
+                                                    .unbounded_send(WriterMessage::Update(update));
+                                            }
+                                        }
+                                        Err(err) => {
+                                            event!(
+                                                Level::WARN,
+                                                height,
+                                                ?err,
+                                                "could not fetch a block the filter matched"
+                                            );
+                                        }
+                                    }
+                                }
+                                Event::FiltersSynced(sync) => {
+                                    event!(
+                                        Level::INFO,
+                                        height = sync.tip().height(),
+                                        "filters synced to tip"
+                                    );
+                                    restart_delay = MIN_RESTART_DELAY;
+                                    for (&height, header) in sync.recent_history() {
+                                        tip = tip.insert(BlockId {
+                                            height,
+                                            hash: header.block_hash(),
+                                        });
+                                    }
+                                    let _ = writer.unbounded_send(WriterMessage::Update(
+                                        FullScanResponse {
+                                            tx_update: Default::default(),
+                                            last_active_indices: Default::default(),
+                                            chain_update: Some(tip.clone()),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        tx = async {
+                            match gossip.as_mut() {
+                                Some(receiver) => receiver.recv().await,
+                                // Nothing subscribed yet, so nothing to hear.
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            match tx {
+                                Some(tx) => {
+                                    let seen_at = std::time::UNIX_EPOCH
+                                        .elapsed()
+                                        .map(|elapsed| elapsed.as_secs())
+                                        .unwrap_or_default();
+                                    if let Some(update) = scan_unconfirmed(&mut watch, &tx, seen_at) {
+                                        event!(
+                                            Level::INFO,
+                                            txid = %tx.compute_txid(),
+                                            "heard an unconfirmed wallet transaction",
+                                        );
+                                        let _ = writer.unbounded_send(WriterMessage::Update(update));
+                                    }
+                                }
+                                None => {
+                                    event!(Level::WARN, "transaction gossip listener stopped");
+                                    gossip = None;
+                                }
+                            }
+                        }
+                        message = req_recv.next() => {
+                            match message {
+                                Some(Message::RefreshWatchSet) => {
+                                    track_wallet(
+                                        &mut watch,
+                                        &super_wallet.lock().expect("must lock").tx_graph.index,
+                                    );
+                                    event!(
+                                        Level::DEBUG,
+                                        scripts = watch.inner().all_spks().len(),
+                                        "refreshed the watched scripts",
+                                    );
+                                    subscribe_watch_set_to_gossip(&requester, &watch, &mut gossip)
+                                        .await;
+                                }
+                                Some(Message::SetStatusSink(_sink)) => {}
+                                Some(Message::Reconnect) => {}
+                                None => {
+                                    node_handle.abort();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+                *self.requester.lock().unwrap() = None;
+                match stopped {
+                    Ok(Ok(())) => event!(Level::WARN, "compact filter node exited"),
+                    Ok(Err(err)) => event!(Level::WARN, %err, "compact filter node exited"),
+                    Err(err) => event!(Level::WARN, %err, "compact filter node failed"),
+                }
+                event!(
+                    Level::INFO,
+                    delay_secs = restart_delay.as_secs(),
+                    "restarting the compact filter node"
+                );
+                let wait = tokio::time::sleep(restart_delay);
+                tokio::pin!(wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut wait => break,
+                        message = req_recv.next() => match message {
+                            Some(Message::Reconnect) => break,
+                            // The next node starts from a fresh snapshot of the wallet.
+                            Some(Message::RefreshWatchSet) => {}
+                            Some(Message::SetStatusSink(_sink)) => {}
+                            None => return,
+                        },
+                    }
+                }
+                restart_delay = (restart_delay * 2).min(MAX_RESTART_DELAY);
+            }
+        });
+        event!(Level::INFO, network = %network, "compact filter node stopped");
+        Ok(())
+    }
+}
+
+/// Watch mempool gossip for `watch`'s scripts and coins, so a payment shows before it confirms.
+/// The first subscription opens the listener and returns its receiver; later ones add to it.
+async fn subscribe_watch_set_to_gossip(
+    requester: &Requester,
+    watch: &WalletIndexer,
+    gossip: &mut Option<Receiver<bitcoin::Transaction>>,
+) {
+    let scripts = watch.inner().all_spks();
+    if scripts.is_empty() {
+        return;
+    }
+    let request =
+        GossipMonitorRequestBuilder::from_expected_output_scripts(scripts.values().cloned())
+            .add_outpoints(watch.outpoints().iter().map(|&(_, outpoint)| outpoint))
+            .build();
+    match requester.subscribe_to_gossip(request).await {
+        Ok(Some(receiver)) => {
+            event!(Level::INFO, "listening for transaction gossip");
+            *gossip = Some(receiver);
+        }
+        Ok(None) => event!(Level::DEBUG, "widened the transaction gossip subscription"),
+        Err(err) => event!(
+            Level::WARN,
+            ?err,
+            "could not subscribe to transaction gossip"
+        ),
+    }
+}
+
+/// What the event loop hands the wallet writer, which saves each in the order it was sent.
+enum WriterMessage {
+    Update(FullScanResponse<KeychainId, ConfirmationBlockTime>),
+}
+
+fn write_wallet_updates<SW, F>(
+    super_wallet: SW,
+    messages: mpsc::UnboundedReceiver<WriterMessage>,
+    mut update_action: F,
+) where
+    SW: Deref<Target = sync::Mutex<CoordSuperWallet>>,
+    F: FnMut(frostsnap_core::MasterAppkey, Vec<crate::bitcoin::wallet::Transaction>),
+{
+    for message in futures::executor::block_on_stream(messages) {
+        let mut wallet = super_wallet.lock().expect("must lock");
+        let changed = match message {
+            WriterMessage::Update(update) => wallet.apply_update(update),
+        };
+        match changed {
+            // An update doesn't say whose transactions changed, so every wallet is told.
+            Ok(true) => {
+                for master_appkey in wallet.master_appkeys() {
+                    let txs = wallet.list_transactions(master_appkey);
+                    update_action(master_appkey, txs);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => event!(Level::ERROR, %err, "could not save a wallet update"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bdk_chain::bitcoin::{hashes::Hash, BlockHash};
+
+    fn hash(byte: u8) -> BlockHash {
+        BlockHash::from_byte_array([byte; 32])
+    }
+
+    fn chain(blocks: &[(u32, u8)]) -> CheckPoint {
+        CheckPoint::from_block_ids(blocks.iter().map(|&(height, byte)| BlockId {
+            height,
+            hash: hash(byte),
+        }))
+        .expect("ascending")
+    }
+
+    /// Reaching the tip records the ten headers ending at it, and a restart resumes from the
+    /// oldest of them rather than from an older block.
+    #[test]
+    fn seed_state_resumes_within_the_last_synced_headers() {
+        let blocks = [(0, 0)]
+            .into_iter()
+            .chain((91..=100).map(|height| (height, height as u8)))
+            .collect::<Vec<_>>();
+        let ChainState::Checkpoint(seed) = seed_state(
+            &chain(&blocks),
+            &Snapshot::genesis(bitcoin::Network::Regtest),
+        ) else {
+            panic!("a wallet with history resumes from a checkpoint")
+        };
+        assert_eq!(seed.height(), 91);
+    }
+}
