@@ -184,7 +184,10 @@ impl CoordSuperWallet {
         .collect()
     }
 
-    pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
+    /// Register the key's descriptors, if they aren't yet. Everything that reads a key does this
+    /// first; a chain source that takes what to watch once, when it starts, needs it done for every
+    /// key up front, or it misses one nothing has touched yet.
+    pub fn initialize_key(&mut self, master_appkey: MasterAppkey) {
         if self
             .tx_graph
             .index
@@ -275,7 +278,7 @@ impl CoordSuperWallet {
     }
 
     pub fn list_addresses(&mut self, master_appkey: MasterAppkey) -> Vec<AddressInfo> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
         let (final_address_index, _) = self
             .tx_graph
@@ -299,7 +302,7 @@ impl CoordSuperWallet {
     }
 
     pub fn address(&mut self, master_appkey: MasterAppkey, index: u32) -> Option<AddressInfo> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
         Some(self.address_info(
             master_appkey,
@@ -327,7 +330,7 @@ impl CoordSuperWallet {
     }
 
     pub fn next_address(&mut self, master_appkey: MasterAppkey) -> AddressInfo {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
         let (index, _) = self
             .tx_graph
@@ -350,7 +353,7 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
         derivation_index: u32,
     ) -> Result<bool> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let keychain = BitcoinAccountKeychain::external();
         let mut db = self.db.lock().unwrap();
         let already_shared = self.tx_graph.mutate(&mut db, |tx_graph| {
@@ -370,7 +373,7 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
         path: BitcoinBip32Path,
     ) -> AddressInfo {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         self.address_info(master_appkey, path)
     }
 
@@ -383,7 +386,7 @@ impl CoordSuperWallet {
     }
 
     pub fn list_transactions(&mut self, master_appkey: MasterAppkey) -> Vec<Transaction> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let chain_tip = self.chain.tip();
         let chain_tip_height = chain_tip.height();
         // bdk's canonical order is topological (spend-depth), not by time, so reverse it to
@@ -487,7 +490,7 @@ impl CoordSuperWallet {
         feerate: f32,
         max_inputs: Option<usize>,
     ) -> i64 {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         use bdk_coin_select::{
             Candidate, Drain, FeeRate, Target, TargetFee, TargetOutputs, TR_KEYSPEND_TXIN_WEIGHT,
             TXOUT_BASE_WEIGHT,

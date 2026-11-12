@@ -259,7 +259,7 @@ impl CoordSuperWallet {
         feerate: f32,
         max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
 
         let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
             self.tx_graph
@@ -496,7 +496,7 @@ impl CoordSuperWallet {
         &mut self,
         master_appkey: MasterAppkey,
     ) -> Vec<(BitcoinBip32Path, OutPoint, u64)> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         self.tx_graph
             .graph()
             .filter_chain_unspents(
@@ -527,7 +527,7 @@ impl CoordSuperWallet {
         &mut self,
         master_appkey: MasterAppkey,
     ) -> Vec<(BitcoinBip32Path, OutPoint, u64)> {
-        self.lazily_initialize_key(master_appkey);
+        self.initialize_key(master_appkey);
         let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
             self.tx_graph
                 .graph()
@@ -694,7 +694,7 @@ impl CoordSuperWallet {
         plan: &SendPlan,
         reserved_change: impl IntoIterator<Item = u32>,
     ) -> Result<TransactionTemplate> {
-        self.lazily_initialize_key(plan.master_appkey);
+        self.initialize_key(plan.master_appkey);
 
         self.owned_unspent(plan.master_appkey, plan.selected_outpoints())
             .map_err(|err| anyhow!("a planned input is no longer spendable: {err}"))?;
@@ -1056,7 +1056,7 @@ pub(crate) mod test {
                 .unwrap();
         // Touching the key is what rebuilds attribution, and the wider window is what lets that
         // pass recognise the change.
-        wider.lazily_initialize_key(f.master_appkey);
+        wider.initialize_key(f.master_appkey);
 
         // Spendability, not the frontier: the funding coin is spent, so a plan that balances at all
         // is paying from change the narrower window could not see.
